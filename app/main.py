@@ -3,20 +3,27 @@
 Daily News Automation System - Main Entry Point
 
 功能：
-  1. 從多個 RSS Feed 來源抓取每日新聞 (台灣、國際、財經)
-  2. 格式化為推播訊息
-  3. 透過 Telegram Bot 推播 (LINE Messaging API 暫時停用)
-  4. 支援排程模式 (APScheduler) 或單次執行模式
+  1. 並行從多個 RSS Feed 來源抓取每日新聞 (台灣、日本、歐美、東南亞、國際財經)
+  2. 批次透過 Google Cloud Translation API（免費額度內）翻譯外文標題為繁體中文
+  3. 格式化為推播訊息並透過 Telegram Bot 發送
+  4. 支援 Cloud Run Service (/trigger 同步執行)、Cloud Run Job (單次執行) 與本地排程模式
 
 使用方式：
-  - 單次執行：python app/main.py
-  - 排程模式：python app/main.py --schedule
+  - 單次執行：python -m app.main
+  - 排程模式：python -m app.main --schedule
+  - 服務模式：python -m app.main --server  (Cloud Run Service 設定 PORT 時自動啟用)
 """
 
-import os
-import sys
-import logging
 import argparse
+import hmac
+import json
+import logging
+import os
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Dict
+from urllib.parse import parse_qs, urlparse
 
 # 載入 .env 環境變數（本地開發用；生產環境由雲端平台管理）
 from dotenv import load_dotenv
@@ -24,55 +31,55 @@ from dotenv import load_dotenv
 load_dotenv()
 
 # 匯入自定義模組
-from app.scrapers import NEWS_SOURCES
-from app.notifier import TelegramNotifier  # , LineNotifier  # LINE 暫時停用
-from app.utils import setup_logging, format_news_report
+from app.notifier import TelegramNotifier
+from app.scrapers import NEWS_SOURCES, fetch_all_news
+from app.utils import format_news_report, setup_logging
 
 # 設定 logger
 logger = logging.getLogger(__name__)
 
+# 防止 /trigger 在高併發或重試時同時重複執行
+_job_lock = threading.Lock()
 
-def run_daily_job() -> None:
+
+def run_daily_job() -> Dict:
     """
-    執行每日新聞抓取與推播任務。
-    此函數為核心業務邏輯，可被排程器或 AWS Lambda handler 直接呼叫。
+    執行每日新聞抓取、批次翻譯與推播任務。
+    此函數為核心業務邏輯，可被 Cloud Run Service / Cloud Run Job / 排程器呼叫。
     """
+    start_time = time.monotonic()
     logger.info("=" * 50)
     logger.info("🚀 開始執行每日新聞抓取任務...")
     logger.info("=" * 50)
 
-    # ====== 階段一：抓取新聞 ======
-    news_data = {}
-    for category, scraper in NEWS_SOURCES.items():
-        logger.info(f"📡 正在抓取分類: {category}")
-        articles = scraper.fetch()
-        news_data[category] = articles
-        logger.info(f"   → 取得 {len(articles)} 筆新聞")
+    # ====== 階段一：並行抓取新聞並一次性批次翻譯 ======
+    news_data = fetch_all_news(NEWS_SOURCES)
+    total_articles = sum(len(articles) for articles in news_data.values())
 
     # ====== 階段二：格式化報告 ======
     report = format_news_report(news_data)
-    logger.info(f"📝 新聞報告已產生 (共 {len(report)} 字元)")
+    logger.info(f"📝 新聞報告已產生 (共 {total_articles} 筆新聞，{len(report)} 字元)")
 
     # ====== 階段三：推播通知 ======
     notifiers = []
 
-    # 只在有設定 Token 的情況下才啟用對應的推播管道
     if os.getenv("TELEGRAM_TOKEN"):
         notifiers.append(("Telegram", TelegramNotifier()))
     else:
         logger.warning("⚠️ 未設定 TELEGRAM_TOKEN，跳過 Telegram 推播")
 
-    # [LINE 暫時停用] 若需啟用，請取消以下註解並匯入 LineNotifier
-    # if os.getenv("LINE_TOKEN"):
-    #     notifiers.append(("LINE", LineNotifier()))
-    # else:
-    #     logger.warning("⚠️ 未設定 LINE_TOKEN，跳過 LINE 推播")
-
     if not notifiers:
         logger.warning("⚠️ 沒有任何推播管道被啟用！請至少設定一組 Token。")
         logger.info("以下為本次產生的新聞報告內容：")
         print("\n" + report + "\n")
-        return
+        elapsed = round(time.monotonic() - start_time, 2)
+        return {
+            "success": True,
+            "total_articles": total_articles,
+            "notified": 0,
+            "elapsed_seconds": elapsed,
+            "note": "dry-run (no notifier configured)",
+        }
 
     success_count = 0
     for name, notifier in notifiers:
@@ -82,7 +89,16 @@ def run_daily_job() -> None:
         else:
             logger.error(f"❌ {name} 推播失敗")
 
-    logger.info(f"✅ 每日新聞任務完成！成功推播至 {success_count}/{len(notifiers)} 個管道。")
+    elapsed = round(time.monotonic() - start_time, 2)
+    logger.info(
+        f"✅ 每日新聞任務完成！成功推播至 {success_count}/{len(notifiers)} 個管道 (耗時 {elapsed}s)。"
+    )
+    return {
+        "success": success_count == len(notifiers),
+        "total_articles": total_articles,
+        "notified": success_count,
+        "elapsed_seconds": elapsed,
+    }
 
 
 def start_scheduler() -> None:
@@ -94,8 +110,6 @@ def start_scheduler() -> None:
     from apscheduler.triggers.cron import CronTrigger
 
     scheduler = BlockingScheduler()
-
-    # 設定 Cron Job：每日早上 08:00 (台灣時間)
     trigger = CronTrigger(hour=8, minute=0, timezone="Asia/Taipei")
     scheduler.add_job(run_daily_job, trigger=trigger, id="daily_news_job", name="每日新聞推播")
 
@@ -109,36 +123,88 @@ def start_scheduler() -> None:
         scheduler.shutdown()
 
 
-def start_server() -> None:
-    """
-    啟動簡易 Web Server，用於 Cloud Run 等需要監聽 HTTP Port 的環境。
-    提供 / 端點作健康檢查，/trigger 端點可手動觸發抓取任務。
-    """
-    from http.server import BaseHTTPRequestHandler, HTTPServer
-    import threading
+def create_request_handler():
+    """建立 Cloud Run Service 使用的 HTTP RequestHandler 類別。"""
 
     class RequestHandler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            if self.path == '/':
-                self.send_response(200)
-                self.send_header('Content-Type', 'text/plain; charset=utf-8')
-                self.end_headers()
-                self.wfile.write("TaskNews Service is running. Use /trigger to run job.".encode("utf-8"))
-            elif self.path == '/trigger':
-                # 在背景執行，避免阻斷回應
-                threading.Thread(target=run_daily_job).start()
-                self.send_response(200)
-                self.send_header('Content-Type', 'text/plain; charset=utf-8')
-                self.end_headers()
-                self.wfile.write("Job triggered in background.".encode("utf-8"))
-            else:
-                self.send_response(404)
-                self.end_headers()
+        def _send_json(self, status: int, payload: Dict) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
+        def _is_authorized(self, parsed_url) -> bool:
+            """若環境變數設定了 TRIGGER_SECRET，則驗證 Header 或 query token。"""
+            expected = os.getenv("TRIGGER_SECRET", "").strip()
+            if not expected:
+                return True
+
+            header_token = self.headers.get("X-Trigger-Secret", "").strip()
+            query_token = parse_qs(parsed_url.query).get("token", [""])[0].strip()
+            provided = header_token or query_token
+            return bool(provided) and hmac.compare_digest(provided, expected)
+
+        def _handle_trigger(self, parsed_url) -> None:
+            if not self._is_authorized(parsed_url):
+                logger.warning("拒絕未授權的 /trigger 請求")
+                self._send_json(403, {"status": "forbidden", "error": "Invalid trigger secret"})
+                return
+
+            if not _job_lock.acquire(blocking=False):
+                logger.warning("任務已在執行中，略過重複的 /trigger 請求")
+                self._send_json(409, {"status": "conflict", "message": "Job is already running"})
+                return
+
+            try:
+                # 同步執行直到完成再回傳 HTTP 回應，避免 Cloud Run Service
+                # 在回應後立即對容器 CPU 節流，導致背景執行緒的抓取與翻譯中斷！
+                result = run_daily_job()
+                status_code = 200 if result.get("success") else 500
+                self._send_json(status_code, {"status": "ok" if status_code == 200 else "error", **result})
+            except Exception as e:
+                logger.exception(f"/trigger 執行發生未預期錯誤: {e}")
+                self._send_json(500, {"status": "error", "error": str(e)})
+            finally:
+                _job_lock.release()
+
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            if parsed.path in ("/", "/health"):
+                self._send_json(
+                    200,
+                    {"status": "running", "message": "TaskNews Service is running. Use /trigger to run job."},
+                )
+            elif parsed.path == "/trigger":
+                self._handle_trigger(parsed)
+            else:
+                self._send_json(404, {"status": "not_found"})
+
+        def do_POST(self):
+            parsed = urlparse(self.path)
+            if parsed.path == "/trigger":
+                self._handle_trigger(parsed)
+            else:
+                self._send_json(404, {"status": "not_found"})
+
+        def log_message(self, format, *args):
+            logger.info("HTTP %s - %s", self.address_string(), format % args)
+
+    return RequestHandler
+
+
+def start_server() -> None:
+    """
+    啟動多執行緒 Web Server，用於 Cloud Run Service 等需要監聽 HTTP Port 的環境。
+    提供 / 與 /health 健康檢查，以及 GET/POST /trigger 同步觸發抓取推播任務。
+    """
     port = int(os.environ.get("PORT", 8080))
-    server = HTTPServer(('0.0.0.0', port), RequestHandler)
-    logger.info(f"🌐 Web Server 啟動，監聽 Port {port} (支援 Cloud Run 部署)")
-    
+    server = ThreadingHTTPServer(("0.0.0.0", port), create_request_handler())
+    logger.info(f"🌐 Web Server 啟動，監聽 Port {port} (Cloud Run Service 模式)")
+    if not os.getenv("TRIGGER_SECRET"):
+        logger.info("💡 提示：可選填環境變數 TRIGGER_SECRET 以保護 /trigger 端點。")
+
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -146,27 +212,16 @@ def start_server() -> None:
         server.server_close()
 
 
-# ==========================================
-# AWS Lambda 入口點 (若使用 Serverless 部署)
-# ==========================================
 def lambda_handler(event, context):
-    """
-    AWS Lambda handler。
-    當 CloudWatch Event (cron) 觸發 Lambda 時，會呼叫此函數。
-    """
+    """AWS Lambda 入口點（保留相容性）。"""
     setup_logging()
-    run_daily_job()
-    return {"statusCode": 200, "body": "Daily news job completed."}
+    result = run_daily_job()
+    return {"statusCode": 200 if result["success"] else 500, "body": json.dumps(result)}
 
 
-# ==========================================
-# 主程式入口
-# ==========================================
 if __name__ == "__main__":
-    # 初始化日誌系統
     setup_logging()
 
-    # 解析命令列參數
     parser = argparse.ArgumentParser(description="每日新聞自動化推播系統")
     parser.add_argument(
         "--schedule",
@@ -180,11 +235,10 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
-    # 自動偵測：如果環境變數有 PORT（如 Cloud Run），或是帶有 --server 參數，就啟動 Web Server
+    # 自動偵測：若環境變數有 PORT（Cloud Run Service）或帶 --server 參數，啟動 Web Server
     if args.server or "PORT" in os.environ:
         start_server()
     elif args.schedule:
         start_scheduler()
     else:
-        # 單次執行模式
         run_daily_job()

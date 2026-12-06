@@ -1,74 +1,160 @@
 """
 測試模組：新聞抓取器 (Scrapers)
 """
-import pytest
-from unittest.mock import patch, MagicMock
-from app.scrapers import RSSScraper, NewsScraper, NEWS_SOURCES
+
+from unittest.mock import MagicMock, patch
+
+from app.scrapers import MultiRSSScraper, NEWS_SOURCES, NewsScraper, RSSScraper, fetch_all_news
+
+
+def _mock_http_response(content: bytes = b"<rss></rss>"):
+    resp = MagicMock()
+    resp.content = content
+    resp.raise_for_status = MagicMock()
+    return resp
 
 
 class TestRSSScraper:
     """RSSScraper 單元測試"""
 
-    def test_fetch_returns_list(self):
-        """測試 fetch() 回傳值為 list"""
-        scraper = RSSScraper(url="https://example.com/rss", limit=5)
-        with patch("app.scrapers.feedparser.parse") as mock_parse:
-            mock_entry = MagicMock()
-            mock_entry.title = "Test News"
-            mock_entry.link = "https://example.com/1"
-            mock_parse.return_value.entries = [mock_entry]
-            mock_parse.return_value.bozo = False
-            result = scraper.fetch()
-            assert isinstance(result, list)
-            assert len(result) == 1
-            assert result[0]["title"] == "Test News"
+    @patch("app.scrapers.requests.get")
+    @patch("app.scrapers.feedparser.parse")
+    def test_fetch_returns_list_with_cleaned_title_and_source(self, mock_parse, mock_get):
+        mock_get.return_value = _mock_http_response()
+        mock_entry = MagicMock()
+        mock_entry.title = "S&amp;P 500 &#39;Rally&#39;"
+        mock_entry.link = "https://example.com/1"
+        mock_parse.return_value.entries = [mock_entry]
+        mock_parse.return_value.bozo = False
 
-    def test_fetch_respects_limit(self):
-        """測試 limit 參數正確限制回傳數量"""
+        scraper = RSSScraper(url="https://example.com/rss", limit=5, name="Test Source")
+        result = scraper.fetch()
+        assert len(result) == 1
+        assert result[0]["title"] == "S&P 500 'Rally'"
+        assert result[0]["link"] == "https://example.com/1"
+        assert result[0]["source"] == "Test Source"
+
+    @patch("app.scrapers.requests.get")
+    @patch("app.scrapers.feedparser.parse")
+    def test_fetch_respects_limit(self, mock_parse, mock_get):
+        mock_get.return_value = _mock_http_response()
+        entries = []
+        for i in range(5):
+            e = MagicMock()
+            e.title = f"News {i}"
+            e.link = f"https://example.com/{i}"
+            entries.append(e)
+        mock_parse.return_value.entries = entries
+        mock_parse.return_value.bozo = False
+
         scraper = RSSScraper(url="https://example.com/rss", limit=2)
-        with patch("app.scrapers.feedparser.parse") as mock_parse:
-            entries = []
-            for i in range(5):
-                e = MagicMock()
-                e.title = f"News {i}"
-                e.link = f"https://example.com/{i}"
-                entries.append(e)
-            mock_parse.return_value.entries = entries
-            mock_parse.return_value.bozo = False
-            result = scraper.fetch()
-            assert len(result) == 2
+        result = scraper.fetch()
+        assert len(result) == 2
 
-    def test_fetch_handles_exception(self):
-        """測試網路異常時回傳空列表（優雅降級）"""
+    @patch("app.scrapers.requests.get", side_effect=Exception("Network error"))
+    def test_fetch_handles_exception(self, mock_get):
         scraper = RSSScraper(url="https://invalid-url.example")
-        with patch("app.scrapers.feedparser.parse", side_effect=Exception("Network error")):
-            result = scraper.fetch()
-            assert result == []
+        assert scraper.fetch() == []
 
-    def test_fetch_handles_empty_feed(self):
-        """測試空 Feed 回傳空列表"""
+    @patch("app.scrapers.requests.get")
+    @patch("app.scrapers.feedparser.parse")
+    def test_fetch_handles_empty_feed(self, mock_parse, mock_get):
+        mock_get.return_value = _mock_http_response()
+        mock_parse.return_value.entries = []
+        mock_parse.return_value.bozo = False
+
         scraper = RSSScraper(url="https://example.com/rss")
-        with patch("app.scrapers.feedparser.parse") as mock_parse:
-            mock_parse.return_value.entries = []
-            mock_parse.return_value.bozo = False
-            result = scraper.fetch()
-            assert result == []
+        assert scraper.fetch() == []
 
-    def test_translate_title_fallback_on_error_500(self):
-        """測試當翻譯回傳 Error 500 等錯誤內容時，優雅降級回傳原始標題"""
-        scraper = RSSScraper(url="https://example.com/rss", translate_to_zh=True)
-        original_title = "Global Market Rally"
-        error_500_response = "Error 500 (Server Error)!!1500.That’s an error."
+    @patch("app.scrapers.requests.get")
+    @patch("app.scrapers.feedparser.parse")
+    def test_fetch_translates_in_single_batch(self, mock_parse, mock_get):
+        mock_get.return_value = _mock_http_response()
+        e1, e2 = MagicMock(), MagicMock()
+        e1.title, e1.link = "Title A", "https://example.com/a"
+        e2.title, e2.link = "Title B", "https://example.com/b"
+        mock_parse.return_value.entries = [e1, e2]
+        mock_parse.return_value.bozo = False
 
-        with patch("app.scrapers.requests.get") as mock_get, patch("app.scrapers.translator.translate") as mock_trans:
-            mock_get.side_effect = Exception("Network timeout")
-            mock_trans.return_value = error_500_response
-            result = scraper._translate_title(original_title)
-            assert result == original_title
+        mock_translator = MagicMock()
+        mock_translator.translate_batch.return_value = ["標題 A", "標題 B"]
+
+        scraper = RSSScraper(
+            url="https://example.com/rss",
+            limit=5,
+            translate_to_zh=True,
+            translator=mock_translator,
+        )
+        result = scraper.fetch()
+        assert [r["title"] for r in result] == ["標題 A", "標題 B"]
+        mock_translator.translate_batch.assert_called_once_with(["Title A", "Title B"])
 
     def test_news_sources_configured(self):
-        """測試預設新聞來源已正確設定"""
         assert len(NEWS_SOURCES) == 5
-        for name, scraper in NEWS_SOURCES.items():
+        for _, scraper in NEWS_SOURCES.items():
             assert isinstance(scraper, NewsScraper)
 
+
+class TestMultiRSSScraperAndAggregation:
+    @patch("app.scrapers.requests.get")
+    @patch("app.scrapers.feedparser.parse")
+    def test_deduplicates_and_truncates_before_translating(self, mock_parse, mock_get):
+        mock_get.return_value = _mock_http_response()
+
+        def fake_parse(content):
+            feed = MagicMock()
+            feed.bozo = False
+            e1, e2 = MagicMock(), MagicMock()
+            e1.title, e1.link = "Shared Story", "https://example.com/shared"
+            e2.title, e2.link = f"Unique {content.decode()}", "https://example.com/u"
+            feed.entries = [e1, e2]
+            return feed
+
+        mock_get.side_effect = [
+            _mock_http_response(b"1"),
+            _mock_http_response(b"2"),
+        ]
+        mock_parse.side_effect = fake_parse
+
+        mock_translator = MagicMock()
+        mock_translator.translate_batch.side_effect = lambda titles: [f"ZH:{t}" for t in titles]
+
+        scraper = MultiRSSScraper(
+            sources=[
+                {"url": "https://a.example/rss", "limit": 2, "name": "SrcA"},
+                {"url": "https://b.example/rss", "limit": 2, "name": "SrcB"},
+            ],
+            total_limit=2,
+            translate_to_zh=True,
+            translator=mock_translator,
+        )
+        result = scraper.fetch()
+        assert len(result) == 2
+        # 驗證只對去重並截斷後的 2 筆做一次批次翻譯
+        mock_translator.translate_batch.assert_called_once()
+        translated_arg = mock_translator.translate_batch.call_args[0][0]
+        assert len(translated_arg) == 2
+
+    def test_fetch_all_news_batches_translation_across_categories(self):
+        tw_scraper = RSSScraper(url="https://tw.example/rss", translate_to_zh=False, name="CNA")
+        us_scraper = RSSScraper(url="https://us.example/rss", translate_to_zh=True, name="BBC")
+        fin_scraper = RSSScraper(url="https://fin.example/rss", translate_to_zh=True, name="Bloomberg")
+
+        mock_translator = MagicMock()
+        mock_translator.translate_batch.return_value = ["美股大漲", "聯準會會議"]
+
+        with (
+            patch.object(tw_scraper, "fetch_raw", return_value=[{"title": "台灣新聞", "link": "https://tw/1", "source": "CNA"}]),
+            patch.object(us_scraper, "fetch_raw", return_value=[{"title": "US stocks surge", "link": "https://us/1", "source": "BBC"}]),
+            patch.object(fin_scraper, "fetch_raw", return_value=[{"title": "Fed meeting", "link": "https://fin/1", "source": "Bloomberg"}]),
+        ):
+            result = fetch_all_news(
+                {"台灣": tw_scraper, "歐美": us_scraper, "財經": fin_scraper},
+                translator=mock_translator,
+            )
+
+        assert result["台灣"][0]["title"] == "台灣新聞"
+        assert result["歐美"][0]["title"] == "美股大漲"
+        assert result["財經"][0]["title"] == "聯準會會議"
+        # 跨分類只呼叫一次批次翻譯，且不翻譯台灣新聞
+        mock_translator.translate_batch.assert_called_once_with(["US stocks surge", "Fed meeting"])

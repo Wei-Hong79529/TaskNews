@@ -33,6 +33,11 @@ resource "google_project_service" "artifact_api" {
   disable_on_destroy = false
 }
 
+resource "google_project_service" "translate_api" {
+  service            = "translate.googleapis.com"
+  disable_on_destroy = false
+}
+
 # ==========================================
 # 2. Artifact Registry (存放 Docker 映像檔)
 # ==========================================
@@ -68,8 +73,8 @@ resource "google_cloud_run_v2_job" "news_job" {
         }
       }
       
-      # 設定逾時 (與 Lambda timeout 30s 類似)
-      timeout = "60s"
+      # 設定逾時 (放寬至 300s 避免網路延遲導致強制終止)
+      timeout = "300s"
       
       # 最小權限 Service Account (可選，此處預設使用 Compute Engine 預設 SA)
     }

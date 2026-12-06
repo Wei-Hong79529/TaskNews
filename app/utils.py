@@ -3,10 +3,17 @@
 包含日誌設定、訊息格式化等共用功能。
 """
 
+import html
 import logging
 import sys
-import html
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+
+try:
+    from zoneinfo import ZoneInfo
+
+    TAIPEI_TZ = ZoneInfo("Asia/Taipei")
+except Exception:
+    TAIPEI_TZ = timezone(timedelta(hours=8))
 
 
 def setup_logging(level: int = logging.INFO) -> None:
@@ -28,22 +35,22 @@ def setup_logging(level: int = logging.INFO) -> None:
         format=log_format,
         datefmt=date_format,
         handlers=[
-            logging.StreamHandler(sys.stdout),  # 輸出至標準輸出 (CloudWatch Logs 可接收)
+            logging.StreamHandler(sys.stdout),
         ],
     )
 
 
 def format_news_report(news_data: dict) -> str:
     """
-    將抓取到的新聞資料格式化為推播用的訊息字串。
+    將抓取到的新聞資料格式化為推播用的 HTML 訊息字串（台灣時區 Asia/Taipei）。
 
     Args:
-        news_data: {分類名稱: [{"title": "...", "link": "..."}, ...]}
+        news_data: {分類名稱: [{"title": "...", "link": "...", "source": "..."}, ...]}
 
     Returns:
         格式化後的新聞報告字串
     """
-    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+    now = datetime.now(TAIPEI_TZ).strftime("%Y-%m-%d %H:%M")
     report_lines = [f"☀️ 每日新聞快報 ({now})", ""]
 
     for category, articles in news_data.items():
@@ -57,7 +64,9 @@ def format_news_report(news_data: dict) -> str:
         for idx, article in enumerate(articles, start=1):
             title = html.escape(article.get("title", "無標題"))
             link = html.escape(article.get("link", "#"))
-            report_lines.append(f"  {idx}. <a href=\"{link}\">{title}</a>")
+            source = article.get("source", "")
+            source_tag = f" <i>({html.escape(source)})</i>" if source else ""
+            report_lines.append(f'  {idx}. <a href="{link}">{title}</a>{source_tag}')
 
         report_lines.append("")
 

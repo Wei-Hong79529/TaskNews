@@ -4,30 +4,33 @@
 遵循 SOLID 原則中的「開放封閉原則 (OCP)」：只需繼承 NewsScraper 即可新增來源，無需修改現有邏輯。
 """
 
-import feedparser
 import logging
-import requests
 from abc import ABC, abstractmethod
-from typing import List, Dict
-from bs4 import BeautifulSoup
-import time
-from deep_translator import GoogleTranslator, MyMemoryTranslator
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Dict, List, Optional
+
+import feedparser
+import requests
+
+from app.translator import (
+    BaseTranslator,
+    DEFAULT_USER_AGENT,
+    FallbackTranslator,
+    clean_text,
+)
 
 # 設定模組級別的 logger
 logger = logging.getLogger(__name__)
 
-# 建立翻譯器實例（英文 → 繁體中文）
-translator = GoogleTranslator(source="auto", target="zh-TW")
+# 模組級預設翻譯器（優先使用 Google Cloud Translation API，失敗時自動降級）
+default_translator: BaseTranslator = FallbackTranslator()
 
-# 用於檢查翻譯結果是否包含 Google 錯誤訊息的關鍵字
-TRANSLATION_ERROR_KEYWORDS = [
-    "error 500",
-    "server error",
-    "that’s an error",
-    "too many requests",
-    "error 403",
-    "error 404",
-]
+# RSS HTTP 請求設定
+RSS_REQUEST_TIMEOUT = 10
+RSS_HEADERS = {
+    "User-Agent": DEFAULT_USER_AGENT,
+    "Accept": "application/rss+xml, application/xml, application/atom+xml, text/xml;q=0.9, */*;q=0.8",
+}
 
 
 class NewsScraper(ABC):
@@ -35,164 +38,257 @@ class NewsScraper(ABC):
 
     @abstractmethod
     def fetch(self) -> List[Dict[str, str]]:
-        """抓取新聞列表，回傳格式為 [{"title": "...", "link": "..."}]"""
+        """抓取新聞列表，回傳格式為 [{"title": "...", "link": "...", "source": "..."}]"""
         pass
 
 
 class RSSScraper(NewsScraper):
     """
     RSS Feed 抓取器
-    透過 feedparser 解析 RSS/Atom Feed 並回傳前 N 筆新聞。
-    支援自動翻譯標題為繁體中文。
+    透過 requests (含 timeout 與 User-Agent) 抓取後交由 feedparser 解析，
+    並支援批次翻譯標題為繁體中文。
     """
 
-    def __init__(self, url: str, limit: int = 10, translate_to_zh: bool = False):
+    def __init__(
+        self,
+        url: str,
+        limit: int = 10,
+        translate_to_zh: bool = False,
+        name: str = "",
+        translator: Optional[BaseTranslator] = None,
+    ):
         """
         Args:
             url: RSS Feed 的 URL
             limit: 最多回傳的新聞數量 (預設 10 筆)
             translate_to_zh: 是否將標題翻譯為繁體中文 (預設 False)
+            name: 新聞來源名稱（選填，將顯示在推播中）
+            translator: 自訂翻譯器實例（未提供時使用模組預設翻譯器）
         """
         self.url = url
         self.limit = limit
         self.translate_to_zh = translate_to_zh
+        self.name = name
+        self._translator = translator
+
+    @property
+    def translator(self) -> BaseTranslator:
+        return self._translator if self._translator is not None else default_translator
 
     def _translate_title(self, title: str) -> str:
-        """
-        將標題翻譯為繁體中文。
-        若翻譯失敗或包含 Error 500 等錯誤網頁內容，則回傳原始標題（優雅降級）。
-        """
+        """將單筆標題翻譯為繁體中文（保留向後相容介面）。"""
         if not title or not title.strip():
             return title
+        return self.translator.translate(title)
 
-        # 嘗試使用帶有完整 User-Agent 的 Web 請求（避免無標頭請求觸發 Google Translate Error 500）
-        try:
-            url = "https://translate.google.com/m"
-            params = {"sl": "auto", "tl": "zh-TW", "q": title}
-            headers = {
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/120.0.0.0 Safari/537.36"
-                )
-            }
-            resp = requests.get(url, params=params, headers=headers, timeout=5)
-            if resp.status_code == 200:
-                soup = BeautifulSoup(resp.text, "html.parser")
-                elem = soup.find("div", {"class": "result-container"})
-                if elem:
-                    translated = elem.get_text().strip()
-                    if translated and not any(kw in translated.lower() for kw in TRANSLATION_ERROR_KEYWORDS):
-                        return translated
-        except Exception as e:
-            logger.debug(f"直接 Web 翻譯失敗 ({e})，嘗試備用方案...")
-
-        # 備用方案 1：GoogleTranslator
-        try:
-            translated = translator.translate(title)
-            if translated and not any(kw in translated.lower() for kw in TRANSLATION_ERROR_KEYWORDS):
-                return translated
-        except Exception as e:
-            logger.debug(f"GoogleTranslator 翻譯失敗 ({e})，嘗試 MyMemoryTranslator...")
-
-        # 備用方案 2：MyMemoryTranslator
-        try:
-            mymemory_translator = MyMemoryTranslator(source="english", target="chinese traditional")
-            translated = mymemory_translator.translate(title)
-            if translated and not any(kw in translated.lower() for kw in TRANSLATION_ERROR_KEYWORDS):
-                return translated
-        except Exception as e:
-            logger.debug(f"MyMemoryTranslator 翻譯失敗 ({e})")
-            
-        logger.warning(f"所有翻譯方案均失敗，使用原始標題: {title}")
-        return title
-
-    def fetch(self) -> List[Dict[str, str]]:
+    def fetch_raw(self) -> List[Dict[str, str]]:
         """
-        解析 RSS Feed 並回傳前 N 筆新聞。
-        若解析過程中發生錯誤，會記錄日誌並回傳空列表（優雅降級）。
+        僅抓取並解析 RSS Feed，不進行翻譯。
+        若解析或網路請求失敗，記錄日誌並回傳空列表（優雅降級）。
         """
         try:
             logger.info(f"正在抓取 RSS Feed: {self.url}")
-            feed = feedparser.parse(self.url)
+            resp = requests.get(
+                self.url,
+                headers=RSS_HEADERS,
+                timeout=RSS_REQUEST_TIMEOUT,
+            )
+            resp.raise_for_status()
+            feed = feedparser.parse(resp.content)
 
-            # 檢查 feedparser 是否有回報解析錯誤
             if feed.bozo and feed.bozo_exception:
                 logger.warning(f"RSS Feed 解析遇到問題 ({self.url}): {feed.bozo_exception}")
 
-            # 即使有 bozo 錯誤，仍嘗試提取有效的 entries
             if not feed.entries:
                 logger.warning(f"RSS Feed 沒有任何新聞條目: {self.url}")
                 return []
 
-            results = []
+            results: List[Dict[str, str]] = []
             for entry in feed.entries[: self.limit]:
-                title = getattr(entry, "title", "無標題")
-                link = getattr(entry, "link", "#")
+                raw_title = getattr(entry, "title", "無標題")
+                title = clean_text(raw_title) or "無標題"
+                link = getattr(entry, "link", "#") or "#"
 
-                # 若啟用翻譯，將標題翻譯為繁體中文
-                if self.translate_to_zh:
-                    time.sleep(1.5)  # 避免觸發 Google Translate 的 Rate Limit (HTTP 429)
-                    title = self._translate_title(title)
+                article: Dict[str, str] = {"title": title, "link": link}
+                if self.name:
+                    article["source"] = self.name
+                results.append(article)
 
-                results.append({"title": title, "link": link})
-
-            logger.info(f"成功從 {self.url} 抓取到 {len(results)} 筆新聞")
+            logger.info(f"成功從 {self.name or self.url} 抓取到 {len(results)} 筆新聞")
             return results
 
         except Exception as e:
-            # 優雅降級 (Graceful Degradation)：單一來源失敗不影響整體系統
             logger.error(f"抓取 RSS Feed 失敗 ({self.url}): {e}")
             return []
+
+    def fetch(self) -> List[Dict[str, str]]:
+        """解析 RSS Feed，若啟用翻譯則一次性批次翻譯後回傳。"""
+        results = self.fetch_raw()
+        if results and self.translate_to_zh:
+            titles = [a["title"] for a in results]
+            translated_titles = self.translator.translate_batch(titles)
+            for article, zh_title in zip(results, translated_titles):
+                article["title"] = zh_title
+        return results
 
 
 class MultiRSSScraper(NewsScraper):
     """
     多來源 RSS Feed 抓取器
-    從多個 RSS 來源各抓取 N 筆新聞，彙整後去重回傳。
-    適用於單一分類需要整合多個新聞來源的情境。
+    並行從多個 RSS 來源各抓取 N 筆新聞，先去重並截斷至上限，
+    最後才對最終要推播的標題進行一次性批次翻譯（節省額度與時間）。
     """
 
-    def __init__(self, sources: List[Dict], total_limit: int = 10, translate_to_zh: bool = False):
+    def __init__(
+        self,
+        sources: List[Dict],
+        total_limit: int = 10,
+        translate_to_zh: bool = False,
+        translator: Optional[BaseTranslator] = None,
+    ):
         """
         Args:
             sources: RSS 來源清單，格式為 [{"url": "...", "limit": N, "name": "來源名稱"}]
             total_limit: 最終回傳的新聞總數上限
             translate_to_zh: 是否將標題翻譯為繁體中文 (預設 False)
+            translator: 自訂翻譯器實例
         """
         self.sources = sources
         self.total_limit = total_limit
         self.translate_to_zh = translate_to_zh
+        self._translator = translator
 
-    def fetch(self) -> List[Dict[str, str]]:
-        """從多個 RSS 來源抓取新聞，去重後回傳"""
-        all_articles = []
-        seen_titles = set()
+    @property
+    def translator(self) -> BaseTranslator:
+        return self._translator if self._translator is not None else default_translator
 
-        for source in self.sources:
+    def fetch_raw_with_flags(self) -> List[tuple]:
+        """
+        並行抓取所有子來源並去重截斷，回傳 [(article_dict, should_translate), ...]，
+        保留原本 sources 的順序。
+        """
+        if not self.sources:
+            return []
+
+        source_results: Dict[int, List[tuple]] = {}
+
+        def _fetch_one(idx: int, source: Dict) -> tuple:
             should_translate = source.get("translate_to_zh", self.translate_to_zh)
             scraper = RSSScraper(
                 url=source["url"],
                 limit=source.get("limit", 5),
-                translate_to_zh=should_translate,
+                translate_to_zh=False,
+                name=source.get("name", ""),
+                translator=self._translator,
             )
+            articles = scraper.fetch_raw()
+            return idx, [(article, should_translate) for article in articles]
+
+        max_workers = min(len(self.sources), 6)
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = [
+                executor.submit(_fetch_one, idx, src)
+                for idx, src in enumerate(self.sources)
+            ]
+            for future in as_completed(futures):
+                try:
+                    idx, items = future.result()
+                    source_results[idx] = items
+                except Exception as e:
+                    logger.error(f"子來源抓取例外: {e}")
+
+        merged: List[tuple] = []
+        seen_titles = set()
+        for idx in range(len(self.sources)):
+            for article, should_translate in source_results.get(idx, []):
+                key = article["title"].lower()
+                if key not in seen_titles:
+                    seen_titles.add(key)
+                    merged.append((article, should_translate))
+
+        logger.info(f"多來源彙整完成，共取得 {len(merged)} 筆不重複新聞（取前 {self.total_limit} 筆）")
+        return merged[: self.total_limit]
+
+    def fetch(self) -> List[Dict[str, str]]:
+        """並行抓取、去重截斷後，對需要翻譯的新聞進行一次性批次翻譯。"""
+        items = self.fetch_raw_with_flags()
+        if not items:
+            return []
+
+        indices_to_translate = [i for i, (_, flag) in enumerate(items) if flag]
+        if indices_to_translate:
+            titles = [items[i][0]["title"] for i in indices_to_translate]
+            translated = self.translator.translate_batch(titles)
+            for idx, zh_title in zip(indices_to_translate, translated):
+                items[idx][0]["title"] = zh_title
+
+        return [article for article, _ in items]
+
+
+def fetch_all_news(
+    news_sources: Dict[str, NewsScraper],
+    translator: Optional[BaseTranslator] = None,
+) -> Dict[str, List[Dict[str, str]]]:
+    """
+    並行抓取所有分類的新聞，並將所有需要翻譯的外文標題彙整為「單次批次翻譯」呼叫。
+    相較於逐條翻譯，大幅減少翻譯 API 呼叫次數與總執行時間。
+    """
+    active_translator = translator if translator is not None else default_translator
+    categories = list(news_sources.keys())
+    raw_by_category: Dict[str, List[tuple]] = {cat: [] for cat in categories}
+
+    def _fetch_category(category: str, scraper: NewsScraper) -> tuple:
+        logger.info(f"📡 正在抓取分類: {category}")
+        if isinstance(scraper, MultiRSSScraper):
+            items = scraper.fetch_raw_with_flags()
+        elif isinstance(scraper, RSSScraper):
+            articles = scraper.fetch_raw()
+            items = [(a, scraper.translate_to_zh) for a in articles]
+        else:
+            # 支援其他自訂 NewsScraper 子類（直接呼叫 fetch，不再重複翻譯）
             articles = scraper.fetch()
+            items = [(a, False) for a in articles]
+        logger.info(f"   → {category} 取得 {len(items)} 筆新聞")
+        return category, items
 
-            for article in articles:
-                # 以標題去重，避免不同來源的重複新聞
-                if article["title"] not in seen_titles:
-                    seen_titles.add(article["title"])
-                    all_articles.append(article)
+    max_workers = min(len(news_sources), 5) or 1
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [
+            executor.submit(_fetch_category, cat, scraper)
+            for cat, scraper in news_sources.items()
+        ]
+        for future in as_completed(futures):
+            try:
+                category, items = future.result()
+                raw_by_category[category] = items
+            except Exception as e:
+                logger.error(f"分類抓取失敗: {e}")
 
-        logger.info(f"多來源彙整完成，共取得 {len(all_articles)} 筆不重複新聞")
-        return all_articles[: self.total_limit]
+    # 收集所有分類中需要翻譯的標題，一次批次翻譯
+    targets: List[Dict[str, str]] = []
+    for cat in categories:
+        for article, should_translate in raw_by_category[cat]:
+            if should_translate:
+                targets.append(article)
+
+    if targets:
+        titles_to_translate = [a["title"] for a in targets]
+        logger.info(f"🔤 開始一次性批次翻譯共 {len(titles_to_translate)} 筆外文新聞標題...")
+        translated_titles = active_translator.translate_batch(titles_to_translate)
+        for article, zh_title in zip(targets, translated_titles):
+            article["title"] = zh_title
+
+    return {
+        cat: [article for article, _ in raw_by_category[cat]]
+        for cat in categories
+    }
 
 
 # ==========================================
 # 預設新聞來源設定
 # ==========================================
 # 使用官方 RSS Feed 作為資料來源，遵循各網站的 robots.txt 規範
-NEWS_SOURCES = {
+NEWS_SOURCES: Dict[str, NewsScraper] = {
     "🇹🇼 台灣新聞 TOP 10": MultiRSSScraper(
         sources=[
             {"url": "https://feeds.feedburner.com/rsscna/politics", "limit": 5, "name": "中央通訊社"},
@@ -204,7 +300,7 @@ NEWS_SOURCES = {
     "🇯🇵 日本新聞 TOP 10": MultiRSSScraper(
         sources=[
             {"url": "https://www.japantimes.co.jp/feed/topstories/", "limit": 5, "name": "The Japan Times"},
-            {"url": "https://www3.nhk.or.jp/nhkworld/data/en/news/backstory/rss.xml", "limit": 5, "name": "NHK World-Japan"},
+            {"url": "https://www3.nhk.or.jp/nhkworld/data/en/news/backstory/rss.xml", "limit": 5, "name": "NHK World"},
         ],
         total_limit=10,
         translate_to_zh=True,
@@ -214,7 +310,7 @@ NEWS_SOURCES = {
             {"url": "https://feeds.bbci.co.uk/news/world/rss.xml", "limit": 3, "name": "BBC World"},
             {"url": "https://rss.nytimes.com/services/xml/rss/nyt/World.xml", "limit": 3, "name": "NYT World"},
             {"url": "https://www.aljazeera.com/xml/rss/all.xml", "limit": 3, "name": "Al Jazeera"},
-            {"url": "http://rss.cnn.com/rss/edition_world.rss", "limit": 3, "name": "CNN World"},
+            {"url": "https://rss.cnn.com/rss/edition_world.rss", "limit": 3, "name": "CNN World"},
         ],
         total_limit=10,
         translate_to_zh=True,
@@ -232,6 +328,6 @@ NEWS_SOURCES = {
         url="https://feeds.bloomberg.com/markets/news.rss",
         limit=10,
         translate_to_zh=True,
+        name="Bloomberg",
     ),
 }
-
