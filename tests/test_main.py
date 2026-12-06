@@ -151,3 +151,29 @@ class TestCloudRunTriggerServer:
             t.join(timeout=3)
 
         assert first_result["res"][0] == 200
+
+
+class TestRunDailyJobFlow:
+    @patch.dict("os.environ", {"TELEGRAM_TOKEN": "tok", "TELEGRAM_CHAT_ID": "cid"})
+    @patch("app.main.TelegramNotifier")
+    @patch("app.main.DailyEconomyAnalyzer")
+    @patch("app.main.fetch_all_news")
+    def test_sends_news_and_standalone_analysis_messages(
+        self, mock_fetch, mock_analyzer_cls, mock_notifier_cls
+    ):
+        mock_fetch.return_value = {
+            "🇹🇼 台灣新聞 TOP 10": [{"title": "新聞 A", "link": "https://a", "source": "公視新聞"}]
+        }
+        mock_analyzer_cls.return_value.generate_report.return_value = "📊 獨立經濟股市分析"
+        mock_notifier = mock_notifier_cls.return_value
+        mock_notifier.send.return_value = True
+
+        res = app_main.run_daily_job()
+        assert res["success"] is True
+        assert res["analysis_generated"] is True
+        assert res["notified"] == 1
+        assert res["analysis_notified"] == 1
+        # 驗證推播了 2 次：第 1 次每日新聞快報，第 2 次獨立的經濟股市與對台影響分析
+        assert mock_notifier.send.call_count == 2
+        assert "每日新聞快報" in mock_notifier.send.call_args_list[0][0][0]
+        assert mock_notifier.send.call_args_list[1][0][0] == "📊 獨立經濟股市分析"

@@ -89,10 +89,41 @@ class TestRSSScraper:
         assert [r["title"] for r in result] == ["標題 A", "標題 B"]
         mock_translator.translate_batch.assert_called_once_with(["Title A", "Title B"])
 
+    @patch("app.scrapers.requests.get")
+    @patch("app.scrapers.feedparser.parse")
+    def test_strips_publisher_suffix_for_google_news_rss(self, mock_parse, mock_get):
+        mock_get.return_value = _mock_http_response()
+        mock_entry = MagicMock()
+        mock_entry.title = "Fed keeps rates steady - Associated Press"
+        mock_entry.link = "https://news.google.com/rss/articles/1"
+        mock_parse.return_value.entries = [mock_entry]
+        mock_parse.return_value.bozo = False
+
+        scraper = RSSScraper(
+            url="https://news.google.com/rss/search?q=site:apnews.com",
+            limit=5,
+            name="美聯社 AP",
+        )
+        result = scraper.fetch()
+        assert result[0]["title"] == "Fed keeps rates steady"
+        assert result[0]["source"] == "美聯社 AP"
+
     def test_news_sources_configured(self):
         assert len(NEWS_SOURCES) == 5
+        assert "🇯🇵 日本新聞 TOP 10" in NEWS_SOURCES
+        assert "🇺🇸 美國新聞 TOP 10" in NEWS_SOURCES
+        assert "🌏 東南亞新聞 TOP 10" in NEWS_SOURCES
         for _, scraper in NEWS_SOURCES.items():
             assert isinstance(scraper, NewsScraper)
+
+        jp_names = [s["name"] for s in NEWS_SOURCES["🇯🇵 日本新聞 TOP 10"].sources]
+        assert jp_names == ["NHK NEWS WEB", "日本經濟新聞"]
+
+        us_names = [s["name"] for s in NEWS_SOURCES["🇺🇸 美國新聞 TOP 10"].sources]
+        assert us_names == ["美聯社 AP", "Bloomberg", "NPR", "PBS News"]
+
+        asean_names = [s["name"] for s in NEWS_SOURCES["🌏 東南亞新聞 TOP 10"].sources]
+        assert asean_names == ["CNA 亞洲新聞台", "聯合早報", "BenarNews", "Nikkei Asia"]
 
 
 class TestMultiRSSScraperAndAggregation:

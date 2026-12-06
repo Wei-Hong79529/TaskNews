@@ -104,9 +104,13 @@ class RSSScraper(NewsScraper):
                 return []
 
             results: List[Dict[str, str]] = []
+            is_google_news_rss = self.url.startswith("https://news.google.com/rss/")
             for entry in feed.entries[: self.limit]:
                 raw_title = getattr(entry, "title", "無標題")
                 title = clean_text(raw_title) or "無標題"
+                # Google News RSS 標題尾端常附帶 " - 媒體名稱"，去除以避免與來源標籤重複
+                if is_google_news_rss and " - " in title:
+                    title = title.rsplit(" - ", 1)[0].strip() or title
                 link = getattr(entry, "link", "#") or "#"
 
                 article: Dict[str, str] = {"title": title, "link": link}
@@ -299,27 +303,48 @@ NEWS_SOURCES: Dict[str, NewsScraper] = {
     ),
     "🇯🇵 日本新聞 TOP 10": MultiRSSScraper(
         sources=[
-            {"url": "https://www.japantimes.co.jp/feed/topstories/", "limit": 5, "name": "The Japan Times"},
-            {"url": "https://www3.nhk.or.jp/nhkworld/data/en/news/backstory/rss.xml", "limit": 5, "name": "NHK World"},
+            {"url": "https://www.nhk.or.jp/rss/news/cat0.xml", "limit": 5, "name": "NHK NEWS WEB"},
+            {
+                "url": "https://news.google.com/rss/search?q=site:nikkei.com+when:2d&hl=ja&gl=JP&ceid=JP:ja",
+                "limit": 5,
+                "name": "日本經濟新聞",
+            },
         ],
         total_limit=10,
         translate_to_zh=True,
     ),
-    "🌍 歐美新聞 TOP 10": MultiRSSScraper(
+    "🇺🇸 美國新聞 TOP 10": MultiRSSScraper(
         sources=[
-            {"url": "https://feeds.bbci.co.uk/news/world/rss.xml", "limit": 3, "name": "BBC World"},
-            {"url": "https://rss.nytimes.com/services/xml/rss/nyt/World.xml", "limit": 3, "name": "NYT World"},
-            {"url": "https://www.aljazeera.com/xml/rss/all.xml", "limit": 3, "name": "Al Jazeera"},
-            {"url": "https://rss.cnn.com/rss/edition_world.rss", "limit": 3, "name": "CNN World"},
+            {
+                "url": "https://news.google.com/rss/search?q=site:apnews.com+when:2d&hl=en-US&gl=US&ceid=US:en",
+                "limit": 3,
+                "name": "美聯社 AP",
+            },
+            {"url": "https://feeds.bloomberg.com/politics/news.rss", "limit": 3, "name": "Bloomberg"},
+            {"url": "https://feeds.npr.org/1001/rss.xml", "limit": 2, "name": "NPR"},
+            {"url": "https://www.pbs.org/newshour/feeds/rss/headlines", "limit": 2, "name": "PBS News"},
         ],
         total_limit=10,
         translate_to_zh=True,
     ),
     "🌏 東南亞新聞 TOP 10": MultiRSSScraper(
         sources=[
-            {"url": "https://www.bangkokpost.com/rss/data/world.xml", "limit": 4, "name": "Bangkok Post"},
-            {"url": "https://asia.nikkei.com/rss/feed/nar", "limit": 4, "name": "Nikkei Asia"},
-            {"url": "https://www.newmandala.org/feed/", "limit": 4, "name": "New Mandala"},
+            {
+                "url": "https://www.channelnewsasia.com/api/v1/rss-outbound-feed?_format=xml&category=6511",
+                "limit": 3,
+                "name": "CNA 亞洲新聞台",
+            },
+            {
+                "url": "https://news.google.com/rss/search?q=site:zaobao.com.sg+when:2d&hl=zh-CN&gl=SG&ceid=SG:zh-Hans",
+                "limit": 3,
+                "name": "聯合早報",
+            },
+            {
+                "url": "https://news.google.com/rss/search?q=site:benarnews.org+when:7d&hl=en&gl=SG&ceid=SG:en",
+                "limit": 2,
+                "name": "BenarNews",
+            },
+            {"url": "https://asia.nikkei.com/rss/feed/nar", "limit": 2, "name": "Nikkei Asia"},
         ],
         total_limit=10,
         translate_to_zh=True,
@@ -328,6 +353,6 @@ NEWS_SOURCES: Dict[str, NewsScraper] = {
         url="https://feeds.bloomberg.com/markets/news.rss",
         limit=10,
         translate_to_zh=True,
-        name="Bloomberg",
+        name="Bloomberg Markets",
     ),
 }

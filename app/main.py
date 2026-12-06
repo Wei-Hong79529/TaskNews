@@ -31,6 +31,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 # 匯入自定義模組
+from app.analyzer import DailyEconomyAnalyzer
 from app.notifier import TelegramNotifier
 from app.scrapers import NEWS_SOURCES, fetch_all_news
 from app.utils import format_news_report, setup_logging
@@ -56,9 +57,16 @@ def run_daily_job() -> Dict:
     news_data = fetch_all_news(NEWS_SOURCES)
     total_articles = sum(len(articles) for articles in news_data.values())
 
-    # ====== 階段二：格式化報告 ======
+    # ====== 階段二：格式化報告 & 產生獨立的各國經濟股市與對台影響分析 ======
     report = format_news_report(news_data)
     logger.info(f"📝 新聞報告已產生 (共 {total_articles} 筆新聞，{len(report)} 字元)")
+
+    analysis_report = None
+    try:
+        analysis_report = DailyEconomyAnalyzer().generate_report(news_data)
+        logger.info(f"📊 每日經濟股市與對台影響分析已產生 ({len(analysis_report)} 字元)")
+    except Exception as e:
+        logger.error(f"⚠️ 產生每日經濟股市分析失敗（不影響新聞推播）: {e}")
 
     # ====== 階段三：推播通知 ======
     notifiers = []
@@ -70,33 +78,48 @@ def run_daily_job() -> Dict:
 
     if not notifiers:
         logger.warning("⚠️ 沒有任何推播管道被啟用！請至少設定一組 Token。")
-        logger.info("以下為本次產生的新聞報告內容：")
+        logger.info("以下為本次產生的新聞報告與分析內容：")
         print("\n" + report + "\n")
+        if analysis_report:
+            print("\n" + analysis_report + "\n")
         elapsed = round(time.monotonic() - start_time, 2)
         return {
             "success": True,
             "total_articles": total_articles,
+            "analysis_generated": bool(analysis_report),
             "notified": 0,
             "elapsed_seconds": elapsed,
             "note": "dry-run (no notifier configured)",
         }
 
     success_count = 0
+    analysis_notified = 0
     for name, notifier in notifiers:
-        logger.info(f"📤 正在透過 {name} 發送推播...")
-        if notifier.send(report):
+        logger.info(f"📤 正在透過 {name} 發送每日新聞推播...")
+        news_ok = notifier.send(report)
+        if news_ok:
             success_count += 1
         else:
-            logger.error(f"❌ {name} 推播失敗")
+            logger.error(f"❌ {name} 每日新聞推播失敗")
+
+        if analysis_report:
+            logger.info(f"📤 正在透過 {name} 發送獨立的每日經濟股市與對台影響分析...")
+            if notifier.send(analysis_report):
+                analysis_notified += 1
+            else:
+                logger.error(f"❌ {name} 每日經濟股市分析推播失敗")
 
     elapsed = round(time.monotonic() - start_time, 2)
     logger.info(
-        f"✅ 每日新聞任務完成！成功推播至 {success_count}/{len(notifiers)} 個管道 (耗時 {elapsed}s)。"
+        f"✅ 每日新聞任務完成！新聞推播 {success_count}/{len(notifiers)}、"
+        f"經濟股市分析推播 {analysis_notified}/{len(notifiers)} (耗時 {elapsed}s)。"
     )
     return {
         "success": success_count == len(notifiers),
         "total_articles": total_articles,
+        "analysis_generated": bool(analysis_report),
         "notified": success_count,
+        "analysis_notified": analysis_notified,
         "elapsed_seconds": elapsed,
     }
 
