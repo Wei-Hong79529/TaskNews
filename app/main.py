@@ -182,8 +182,14 @@ def create_request_handler():
                 self._send_json(404, {"status": "not_found"})
 
         def do_POST(self):
+            # 讀取並丟棄請求內容（如 Eventarc / Pub/Sub JSON payload），避免連線提前中斷
+            content_length = int(self.headers.get("Content-Length", "0") or 0)
+            if content_length > 0:
+                self.rfile.read(content_length)
+
             parsed = urlparse(self.path)
-            if parsed.path == "/trigger":
+            # 支援 Eventarc / Pub/Sub 與 GCP Console「測試」按鈕預設呼叫的 POST /，以及 POST /trigger
+            if parsed.path in ("/", "/trigger"):
                 self._handle_trigger(parsed)
             else:
                 self._send_json(404, {"status": "not_found"})

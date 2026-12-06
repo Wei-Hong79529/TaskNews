@@ -12,7 +12,7 @@ from unittest.mock import patch
 from app import main as app_main
 
 
-def _invoke_handler(method: str, path: str, headers=None):
+def _invoke_handler(method: str, path: str, headers=None, body: bytes = b""):
     """直接呼叫 RequestHandler（無需綁定實體 TCP Port），回傳 (status_code, json_body)。"""
     handler_cls = app_main.create_request_handler()
     handler = handler_cls.__new__(handler_cls)
@@ -21,11 +21,13 @@ def _invoke_handler(method: str, path: str, headers=None):
     handler.request_version = "HTTP/1.1"
     handler.client_address = ("127.0.0.1", 0)
     handler.wfile = io.BytesIO()
-    handler.rfile = io.BytesIO()
+    handler.rfile = io.BytesIO(body)
 
     msg = Message()
     for k, v in (headers or {}).items():
         msg[k] = v
+    if body and "Content-Length" not in msg:
+        msg["Content-Length"] = str(len(body))
     handler.headers = msg
 
     status_holder = {}
@@ -80,6 +82,23 @@ class TestCloudRunTriggerServer:
         assert finished["done"] is True
         assert body["status"] == "ok"
         assert body["total_articles"] == 10
+
+    @patch.dict("os.environ", {"TRIGGER_SECRET": ""})
+    @patch("app.main.run_daily_job")
+    def test_post_root_triggers_job_for_eventarc(self, mock_job):
+        """測試 Eventarc / GCP Console 測試按鈕發送的 POST / 能正常觸發推播"""
+        mock_job.return_value = {"success": True, "total_articles": 40, "notified": 1, "elapsed_seconds": 2.5}
+        pubsub_payload = json.dumps({"message": {"data": "RGV2ZWxvcGVy"}}).encode("utf-8")
+        status, body = _invoke_handler(
+            "POST",
+            "/",
+            headers={"Content-Type": "application/json", "ce-type": "google.cloud.pubsub.topic.v1.messagePublished"},
+            body=pubsub_payload,
+        )
+        assert status == 200
+        assert body["status"] == "ok"
+        assert body["total_articles"] == 40
+        mock_job.assert_called_once()
 
     @patch.dict("os.environ", {"TRIGGER_SECRET": "my-secret"})
     @patch("app.main.run_daily_job")
